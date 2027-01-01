@@ -24,29 +24,12 @@ It's in early development and there is no release to install yet. Installation a
 
 ## Goals
 
-<table>
-  <tr>
-    <td align="center" width="33%">
-      <img src="images/features/speed.svg" alt="" width="96"><br>
-      <strong>Speed</strong><br>
-      Short waits, even on long documents
-    </td>
-    <td align="center" width="33%">
-      <img src="images/features/reliability.svg" alt="" width="96"><br>
-      <strong>Reliability</strong><br>
-      Results you can trust and probe
-    </td>
-    <td align="center" width="33%">
-      <img src="images/features/quality.svg" alt="" width="96"><br>
-      <strong>Quality</strong><br>
-      Natural translations
-    </td>
-  </tr>
-</table>
+| Speed | Reliability | Quality |
+| :---: | :---: | :---: |
+| ![Speed](images/features/speed.svg) | ![Reliability](images/features/reliability.svg) | ![Quality](images/features/quality.svg) |
+| Short waits, even on long documents | Results you can trust and probe | Natural translations |
 
-# 
-
-# How it works
+## How it works
 
 1. Choose a PDF file.
 2. Select the language you want.

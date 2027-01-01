@@ -1,0 +1,13 @@
+[package]
+name = "pdf-translator-core"
+description = "Translates a PDF into a new one with the same layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+celsus-core.workspace = true
+celsus-pdf.workspace = true
+pdf-translator-engine.workspace = true
+thiserror = "2.0.21"
