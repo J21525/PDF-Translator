@@ -1,0 +1,17 @@
+[package]
+name = "pdf-translator-cli"
+description = "Translates PDF files in the terminal, on the user's own computer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pdf-translator"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ctrlc = "3.5.4"
+pdf-translator-core.workspace = true
+sha2 = "0.11.3"

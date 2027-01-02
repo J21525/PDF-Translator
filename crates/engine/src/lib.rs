@@ -8,6 +8,7 @@
 mod hymt3;
 pub mod models;
 mod opus;
+pub mod protect;
 mod sentences;
 
 use std::path::Path;
@@ -38,6 +39,13 @@ pub enum EngineError {
     Failed(String),
 }
 
+/// Called several times a second with the part of the work that is done, from 0 to 1. The answer `false` asks
+/// the model to stop; the texts it did not finish have no translation then.
+pub type Watch<'a> = &'a mut dyn FnMut(f32) -> bool;
+
+/// How often a model that is busy looks whether it should stop.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// A loaded model.
 pub trait Engine {
     fn model(&self) -> Model;
@@ -57,6 +65,7 @@ pub trait Engine {
         &self,
         texts: &[String],
         attempt: Attempt,
+        watch: Watch<'_>,
     ) -> Result<Vec<Option<String>>, EngineError>;
 }
 

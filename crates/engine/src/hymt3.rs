@@ -6,8 +6,9 @@
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use llama_cpp_2::context::LlamaContext;
@@ -18,9 +19,12 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
-use llama_cpp_2::{LlamaBackendDevice, LlamaBackendDeviceType, list_llama_ggml_backend_devices};
+use llama_cpp_2::{
+    LlamaBackendDevice, LlamaBackendDeviceType, LogOptions, list_llama_ggml_backend_devices,
+    send_logs_to_tracing,
+};
 
-use crate::{Attempt, Engine, EngineError, Model};
+use crate::{Attempt, Engine, EngineError, LOOK, Model, Watch};
 
 /// Texts translated at the same time.
 const SLOTS: usize = 20;
@@ -38,12 +42,22 @@ const AFTER: &str = "<｜hy_Assistant｜>";
 const INSTRUCTION: &str = "Translate the following text into Spanish, addressing the reader formally as \"usted\". \
      Note that you should **only output the translated result without any additional explanation**:\n\n";
 
+/// Said first when the first answer had a mistake in it.
+const CAREFUL: &str = "Be careful with every \"not\", \"no\" and \"without\", and with every number: the translation must say exactly the same. ";
+
 type Answers = Result<Vec<Option<String>>, EngineError>;
 
 struct Job {
     texts: Vec<String>,
     attempt: Attempt,
-    reply: Sender<Answers>,
+    stop: Arc<AtomicBool>,
+    reply: Sender<News>,
+}
+
+enum News {
+    /// The part of the work that is done.
+    Done(f32),
+    Finished(Answers),
 }
 
 /// The model lives on a thread of its own, which owns everything that belongs to the card.
@@ -61,14 +75,31 @@ fn backend() -> Result<&'static LlamaBackend, EngineError> {
     static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
     BACKEND
         .get_or_init(|| {
+            let quiet = std::env::var_os("PDF_TRANSLATOR_LOG").is_none();
+            if quiet {
+                // Before the start, which already writes about the cards it finds.
+                send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
+            }
             let mut backend = LlamaBackend::init().map_err(|e| e.to_string())?;
-            if std::env::var_os("PDF_TRANSLATOR_LOG").is_none() {
+            if quiet {
                 backend.void_logs();
             }
             Ok(backend)
         })
         .as_ref()
         .map_err(failed)
+}
+
+/// Whether the graphics driver brought Vulkan. Windows programs here load it late, so that OPUS also works
+/// without it, and using it when it is missing would end the program.
+fn has_vulkan() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: this is the system's Vulkan loader, whose start-up code has no conditions.
+        unsafe { libloading::Library::new("vulkan-1.dll") }.is_ok()
+    }
+    #[cfg(not(windows))]
+    true
 }
 
 /// The card with the most free memory; a separate card goes before one that is part of the processor.
@@ -96,6 +127,9 @@ fn choose_gpu(devices: Vec<LlamaBackendDevice>) -> Result<LlamaBackendDevice, En
 impl HyMt3 {
     pub fn load(dir: &Path) -> Result<Self, EngineError> {
         let path = dir.join(Model::HyMt3.files()[0].name);
+        if !has_vulkan() {
+            return Err(EngineError::NoGpu);
+        }
         let gpu = choose_gpu({
             backend()?;
             list_llama_ggml_backend_devices()
@@ -145,8 +179,9 @@ impl Engine for HyMt3 {
         SLOTS * 4
     }
 
-    fn translate(&self, texts: &[String], attempt: Attempt) -> Answers {
-        let (reply, answer) = channel();
+    fn translate(&self, texts: &[String], attempt: Attempt, watch: Watch<'_>) -> Answers {
+        let (reply, news) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
         let gone = || failed("its thread ended");
         self.jobs
             .as_ref()
@@ -154,10 +189,22 @@ impl Engine for HyMt3 {
             .send(Job {
                 texts: texts.to_vec(),
                 attempt,
+                stop: stop.clone(),
                 reply,
             })
             .map_err(|_| gone())?;
-        answer.recv().map_err(|_| gone())?
+        let mut done = 0.0;
+        loop {
+            match news.recv_timeout(LOOK) {
+                Ok(News::Finished(answers)) => return answers,
+                Ok(News::Done(part)) => done = part,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(gone()),
+            }
+            if !watch(done) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -201,7 +248,8 @@ fn serve(
         return;
     }
     while let Ok(job) = inbox.recv() {
-        let _ = job.reply.send(worker.run(&job.texts, job.attempt));
+        let answers = worker.run(&job);
+        let _ = job.reply.send(News::Finished(answers));
     }
 }
 
@@ -252,16 +300,27 @@ fn sampler(attempt: Attempt, text: usize) -> LlamaSampler {
 }
 
 impl Worker<'_> {
-    fn prompt(&self, text: &str) -> Vec<LlamaToken> {
+    fn prompt(&self, text: &str, attempt: Attempt) -> Vec<LlamaToken> {
+        let first = match attempt {
+            Attempt::First => "",
+            Attempt::Again => CAREFUL,
+        };
         let vocab = self.model.vocab();
-        let mut tokens = vocab.tokenize(format!("{BEFORE}{INSTRUCTION}").as_bytes(), false, true);
+        let mut tokens = vocab.tokenize(
+            format!("{BEFORE}{first}{INSTRUCTION}").as_bytes(),
+            false,
+            true,
+        );
         // The text of a PDF is never read as control tokens.
         tokens.extend(vocab.tokenize(text.as_bytes(), false, false));
         tokens.extend(vocab.tokenize(AFTER.as_bytes(), false, true));
         tokens
     }
 
-    fn run(&mut self, texts: &[String], attempt: Attempt) -> Answers {
+    fn run(&mut self, job: &Job) -> Answers {
+        let texts = &job.texts;
+        let whole: usize = texts.iter().map(String::len).sum();
+        let mut done = 0;
         self.context.clear_kv_cache();
         let mut answers: Vec<Option<String>> = vec![None; texts.len()];
         let mut waiting: VecDeque<Waiting> = VecDeque::new();
@@ -270,7 +329,7 @@ impl Worker<'_> {
                 answers[i] = Some(String::new());
                 continue;
             }
-            let prompt = self.prompt(text);
+            let prompt = self.prompt(text, job.attempt);
             let longest = prompt.len() * 2 + 32;
             // One that cannot fit even alone keeps `None`.
             if prompt.len() + longest <= CONTEXT {
@@ -286,6 +345,9 @@ impl Worker<'_> {
         let mut room = CONTEXT;
         let mut batch = LlamaBatch::new(BATCH, 1);
         loop {
+            if job.stop.load(Ordering::Relaxed) {
+                return Ok(answers);
+            }
             for slot in &mut slots {
                 if slot.is_some() {
                     continue;
@@ -307,7 +369,7 @@ impl Worker<'_> {
                     written: 0,
                     longest: w.longest,
                     room: needs,
-                    sampler: sampler(attempt, w.text),
+                    sampler: sampler(job.attempt, w.text),
                     next: None,
                     output: None,
                 });
@@ -361,6 +423,8 @@ impl Worker<'_> {
                         let text = String::from_utf8_lossy(&r.answer).trim().to_owned();
                         answers[r.text] = Some(text).filter(|t| !t.is_empty());
                     }
+                    done += texts[r.text].len();
+                    let _ = job.reply.send(News::Done(done as f32 / whole as f32));
                     room += r.room;
                     self.context
                         .clear_kv_cache_seq(Some(id as u32), None, None)

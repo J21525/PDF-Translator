@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use pdf_translator_engine::{Attempt, Model};
+use pdf_translator_engine::{Attempt, Model, Watch};
 
 use super::*;
 
@@ -11,6 +11,7 @@ struct Fake {
     first: fn(&str) -> Option<String>,
     again: fn(&str) -> Option<String>,
     asked: RefCell<Vec<(Attempt, usize)>>,
+    batch: usize,
 }
 
 impl Fake {
@@ -19,6 +20,7 @@ impl Fake {
             first,
             again,
             asked: RefCell::default(),
+            batch: 100,
         }
     }
 }
@@ -34,13 +36,15 @@ impl Engine for Fake {
         false
     }
     fn batch_size(&self) -> usize {
-        100
+        self.batch
     }
     fn translate(
         &self,
         texts: &[String],
         attempt: Attempt,
+        watch: Watch<'_>,
     ) -> Result<Vec<Option<String>>, EngineError> {
+        watch(1.0);
         self.asked.borrow_mut().push((attempt, texts.len()));
         let answer = match attempt {
             Attempt::First => self.first,
@@ -208,7 +212,10 @@ fn what_cannot_be_translated_is_an_error() {
         ..Options::default()
     };
     let result = run(&["The first page of the book"], &engine, &options);
-    assert!(matches!(result, Err(Error::NoSuchPage(9))));
+    assert!(matches!(
+        result,
+        Err(Error::NoSuchPage { page: 9, last: 1 })
+    ));
     let options = Options {
         fonts_dir: Some("no such folder".into()),
         ..Options::default()
@@ -218,7 +225,7 @@ fn what_cannot_be_translated_is_an_error() {
 }
 
 #[test]
-fn stopping_leaves_a_whole_pdf() {
+fn stopping_gives_no_pdf() {
     let engine = Fake::new(spanish, spanish);
     let doc = book(&["The first page of the book"]);
     let (pdf, report) = translate(
@@ -229,8 +236,8 @@ fn stopping_leaves_a_whole_pdf() {
         &AtomicBool::new(true),
     )
     .unwrap();
-    assert!(report.cancelled && report.pages == 0);
-    assert_eq!(page_text(&pdf, 1), "The first page of the book");
+    assert!(report.cancelled && report.pages == 0 && pdf.is_empty());
+    assert!(engine.asked.borrow().is_empty());
 }
 
 #[test]
@@ -240,6 +247,115 @@ fn a_file_is_never_overwritten() {
     assert!(matches!(save(&path, b"new"), Err(Error::OutputExists(_))));
     assert_eq!(fs::read(&path).unwrap(), b"mine");
     fs::remove_file(path).unwrap();
+}
+
+fn temporary(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("pdf-translator-{name}-{}", std::process::id()))
+}
+
+#[test]
+fn a_stopped_translation_goes_on_where_it_was() {
+    let resume = temporary("goes-on");
+    let output = temporary("goes-on.pdf");
+    let input = temporary("goes-on-input.pdf");
+    fs::write(&input, include_bytes!("../../../tests/pdfs/sample.pdf")).unwrap();
+    let options = Options {
+        resume: Some(resume.clone()),
+        ..Options::default()
+    };
+    // Passes the checks: nothing is missing, and it has enough words that say "no".
+    let same = |t: &str| Some(format!("{t} no no"));
+    let mut stop = Fake::new(same, same);
+    stop.batch = 5;
+    let cancel = AtomicBool::new(false);
+    let mut watch = |p| {
+        if matches!(p, Progress::Translated { percent: 1.. }) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let report = translate_pdf(&input, &output, &stop, &options, &mut watch, &cancel).unwrap();
+    assert!(report.cancelled && !output.exists() && resume.exists());
+    assert_eq!(stop.asked.borrow()[0], (Attempt::First, 5));
+
+    let go_on = Fake::new(same, same);
+    let cancel = AtomicBool::new(false);
+    let report = translate_pdf(&input, &output, &go_on, &options, &mut |_| {}, &cancel).unwrap();
+    assert!(!report.cancelled && output.exists() && !resume.exists());
+
+    let fresh = Fake::new(same, same);
+    let doc = Document::open(&input).unwrap();
+    translate(&doc, &fresh, &Options::default(), &mut |_| {}, &cancel).unwrap();
+    assert_eq!(
+        go_on.asked.borrow()[0].1 + 5,
+        fresh.asked.borrow()[0].1,
+        "the five that were ready are not asked for again"
+    );
+    fs::remove_file(input).unwrap();
+    fs::remove_file(output).unwrap();
+}
+
+#[test]
+fn a_paragraph_over_two_columns_is_one_text() {
+    let doc = Document::load(include_bytes!("../../../tests/pdfs/sample.pdf").to_vec()).unwrap();
+    let page = &doc.pages().unwrap()[0];
+    let found: Vec<Found> = extract_page(&doc, page, 1)
+        .unwrap()
+        .layout
+        .blocks
+        .into_iter()
+        .filter(|b| !b.protected)
+        .map(|block| Found { page: 1, block })
+        .collect();
+    let paragraphs = paragraphs::group(&found);
+    let split: Vec<_> = paragraphs.iter().filter(|p| p.parts.len() > 1).collect();
+    assert_eq!(split.len(), 1, "{split:#?}");
+    assert!(
+        split[0]
+            .text
+            .contains("Our oldest cultivated plants, such as wheat")
+    );
+    assert_eq!(split[0].parts.len(), 2);
+}
+
+#[test]
+fn a_mistake_that_stays_is_reported() {
+    let engine = Fake::new(
+        |_| Some("Fue escrito a mano".into()),
+        |_| Some("Fue escrito a mano".into()),
+    );
+    let pages = ["It was written in 1859 by hand"];
+    let (pdf, report) = run(&pages, &engine, &Options::default()).unwrap();
+    assert_eq!(page_text(&pdf, 1), "Fue escrito a mano");
+    assert_eq!(report.doubtful, [1]);
+    assert!(report.left.is_empty());
+}
+
+#[test]
+fn a_changed_link_is_asked_for_again() {
+    let engine = Fake::new(
+        |_| Some("Visite www.ejemplo.org hoy mismo".into()),
+        |_| Some("Visite www.example.org hoy mismo".into()),
+    );
+    let pages = ["Please visit www.example.org today"];
+    let (pdf, _) = run(&pages, &engine, &Options::default()).unwrap();
+    assert_eq!(page_text(&pdf, 1), "Visite www.example.org hoy mismo");
+}
+
+#[test]
+fn a_file_is_inspected_without_a_model() {
+    let input = temporary("inspect.pdf");
+    fs::write(&input, include_bytes!("../../../tests/pdfs/sample.pdf")).unwrap();
+    assert_eq!(inspect(&input, &Options::default()).unwrap(), 2);
+    let options = Options {
+        pages: vec![3],
+        ..Options::default()
+    };
+    let error = inspect(&input, &options).unwrap_err();
+    assert!(matches!(error, Error::NoSuchPage { page: 3, last: 2 }));
+    fs::write(&input, b"this is not a PDF").unwrap();
+    let error = inspect(&input, &Options::default()).unwrap_err();
+    assert!(matches!(error, Error::NotPdf));
+    fs::remove_file(input).unwrap();
 }
 
 /// Its title reaches a little into the second column, and the paragraphs of the first are still running text.

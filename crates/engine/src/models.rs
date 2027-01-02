@@ -81,6 +81,8 @@ pub enum DownloadError {
     Network { file: &'static str, why: String },
     #[error("{file} arrived damaged and was deleted. Try again")]
     Damaged { file: &'static str },
+    #[error("not enough space on the disk: {needed_mb} MB are needed and {free_mb} MB are free")]
+    NoSpace { needed_mb: u64, free_mb: u64 },
     #[error("could not save the model: {0}")]
     Disk(#[from] io::Error),
 }
@@ -100,7 +102,7 @@ impl Model {
     pub fn description(self) -> &'static str {
         match self {
             Model::HyMt3 => "Best quality. Needs a graphics card. 1.35 GB",
-            Model::Opus => "Light. Runs on any computer, without a graphics card. 85 MB",
+            Model::Opus => "Light. Runs on any computer, without a graphics card. 83 MB",
         }
     }
 
@@ -137,6 +139,8 @@ impl Model {
         let dir = self.dir(models_dir);
         fs::create_dir_all(&dir)?;
         let total = self.download_bytes();
+        let here: u64 = self.files().iter().map(|f| on_disk(f, &dir)).sum();
+        enough_space(total - here, fs4::available_space(&dir)?)?;
         let mut ready = 0;
         for file in self.files() {
             let path = dir.join(file.name);
@@ -148,6 +152,30 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// How much of a file is there, finished or not.
+fn on_disk(file: &ModelFile, dir: &Path) -> u64 {
+    let path = dir.join(file.name);
+    [path.with_extension("part"), path]
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok())
+        .map(|m| m.len().min(file.bytes))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Some space has to stay free for everything else the computer does.
+fn enough_space(needed: u64, free: u64) -> Result<(), DownloadError> {
+    const MB: u64 = 1024 * 1024;
+    const SPARE: u64 = 200 * MB;
+    if needed > 0 && free < needed + SPARE {
+        return Err(DownloadError::NoSpace {
+            needed_mb: (needed + SPARE) / MB,
+            free_mb: free / MB,
+        });
+    }
+    Ok(())
 }
 
 impl fmt::Display for Model {
@@ -284,6 +312,18 @@ mod tests {
             .unwrap();
         assert!(!Model::Opus.is_installed(&root));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_is_noticed_before_the_download() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert!(enough_space(GB, 2 * GB).is_ok());
+        assert!(enough_space(0, 0).is_ok());
+        let error = enough_space(GB, GB).unwrap_err().to_string();
+        assert!(
+            error.contains("1224 MB") && error.contains("1024 MB"),
+            "{error}"
+        );
     }
 
     #[test]

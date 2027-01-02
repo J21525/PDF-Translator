@@ -1392,6 +1392,32 @@ fn find_gutters(glyphs: &[G], rows: &[Vec<usize>]) -> std::collections::HashSet<
             trailing.push((ri, ink[k], glyphs[last].rect.x1));
         }
     }
+    // PDF Translator: in a justified paragraph three lines can end in the same short word, set at the same place
+    // behind a wide space. That is no column if the line above or below runs on where the space is.
+    let extent = |row: &[usize]| {
+        let mut ink = row.iter().map(|&i| &glyphs[i]).filter(|g| !g.space);
+        let first = ink.next()?;
+        let last = ink.next_back().unwrap_or(first);
+        Some((first.rect.x0, last.rect.x1, first.baseline, first.size))
+    };
+    let extents: Vec<_> = rows.iter().map(|r| extent(r)).collect();
+    let run_over = |gap: &Gap| {
+        let Some((_, _, baseline, size)) = extents[gap.row] else {
+            return false;
+        };
+        extents.iter().enumerate().any(|(ri, e)| {
+            e.is_some_and(|(x0, x1, other, other_size)| {
+                ri != gap.row
+                    && (other - baseline).abs() < size * 1.8
+                    && (other_size - size).abs() < size * 0.05
+                    && x0 < gap.x0 - size
+                    && x1 > gap.x1 + size
+                    && !gaps
+                        .iter()
+                        .any(|o| o.row == ri && o.x0 < gap.x1 && o.x1 > gap.x0)
+            })
+        })
+    };
     let mut out = std::collections::HashSet::new();
     for &(ri, first, right) in &trailing {
         if trailing
@@ -1404,7 +1430,7 @@ fn find_gutters(glyphs: &[G], rows: &[Vec<usize>]) -> std::collections::HashSet<
         }
     }
     for gap in &gaps {
-        if !gap.wide {
+        if !gap.wide || (gap.wordlike && run_over(gap)) {
             continue;
         }
         let shared_edge = edges.iter().filter(|e| (*e - gap.x0).abs() < 1.0).count() >= 3;
@@ -2188,6 +2214,24 @@ mod tests {
             !split.iter().any(|(r, _)| *r == 4),
             "no split inside a word"
         );
+    }
+
+    #[test]
+    fn lines_that_end_in_the_same_word_are_not_a_column() {
+        let full = "x".repeat(44);
+        let wide = "x".repeat(40);
+        let page = |between: &str| {
+            let mut g = Vec::new();
+            let rows: Vec<_> = (0..6)
+                .map(|n| match n % 2 {
+                    0 => row_glyphs(&mut g, 14.0 * n as f32, &wide, "the", 222.0),
+                    _ => row_glyphs(&mut g, 14.0 * n as f32, between, "", 222.0),
+                })
+                .collect();
+            find_gutters(&g, &rows).len()
+        };
+        assert_eq!(page(&full), 0, "the lines between run on");
+        assert_eq!(page(&wide), 3, "nothing crosses the gap: a real column");
     }
 
     #[test]

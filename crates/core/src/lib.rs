@@ -5,10 +5,12 @@
 //! `pdf-translator-engine`.
 
 mod blocks;
+mod paragraphs;
+mod resume;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,19 +24,27 @@ use celsus_pdf::Document;
 pub use pdf_translator_engine as engine;
 use pdf_translator_engine::{Engine, EngineError};
 
+use crate::paragraphs::Found;
+use crate::resume::Saved;
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Pages to translate, counted from 1. Empty means all. The others stay as they are.
     pub pages: Vec<usize>,
     /// Where the fonts to write with are. The system's own folder when it is `None`.
     pub fonts_dir: Option<PathBuf>,
+    /// A file to keep finished translations in. If it has some from an earlier run they are used, and it is
+    /// deleted when the new PDF is saved. It belongs to one document and one model.
+    pub resume: Option<PathBuf>,
 }
 
 /// How far a translation is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
-    /// Every text of the pages up to `done` is translated.
-    Translated { done: usize, pages: usize },
+    /// The text of `done` pages is read.
+    Read { done: usize, pages: usize },
+    /// So much of the whole text is translated.
+    Translated { percent: u8 },
     /// `done` pages are written.
     Written { done: usize, pages: usize },
 }
@@ -48,7 +58,10 @@ pub struct Report {
     pub translated: usize,
     /// Texts left in English, with the page they are on.
     pub left: Vec<Left>,
-    /// Stopped by the user. The pages that were finished are in the new PDF.
+    /// Pages with a translation that failed a check, such as a number or a "not" that is missing. One entry for
+    /// each text.
+    pub doubtful: Vec<usize>,
+    /// Stopped by the user. No new PDF was saved.
     pub cancelled: bool,
     /// A page that could not be read or written. The pages after it stay in English.
     pub failed: Option<String>,
@@ -73,9 +86,17 @@ pub enum Why {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the PDF could not be read: {0}")]
-    Pdf(#[from] celsus_pdf::Error),
-    #[error("the PDF has no page {0}")]
-    NoSuchPage(usize),
+    Pdf(#[source] celsus_pdf::Error),
+    #[error(
+        "the PDF is protected with a password. Save a copy without the password and translate that"
+    )]
+    Password,
+    #[error("the file is not a PDF")]
+    NotPdf,
+    #[error("the PDF has no page {page}. Its last page is {last}")]
+    NoSuchPage { page: usize, last: usize },
+    #[error("the finished translations could not be kept: {0}")]
+    Resume(#[source] std::io::Error),
     #[error(
         "there is no text to translate. The pages may be scanned pictures, which are not supported yet"
     )]
@@ -92,8 +113,42 @@ pub enum Error {
     Write(String),
 }
 
+impl From<celsus_pdf::Error> for Error {
+    fn from(e: celsus_pdf::Error) -> Self {
+        match e {
+            celsus_pdf::Error::PasswordProtected => Error::Password,
+            e => Error::Pdf(e),
+        }
+    }
+}
+
+/// Make sure that `input` can be translated, without a model. Gives the number of pages to translate.
+pub fn inspect(input: &Path, options: &Options) -> Result<usize, Error> {
+    // The mark of a PDF is allowed to have a little in front of it.
+    let mut start = Vec::new();
+    let file = fs::File::open(input).map_err(celsus_pdf::Error::from)?;
+    file.take(1024)
+        .read_to_end(&mut start)
+        .map_err(celsus_pdf::Error::from)?;
+    if !start.windows(5).any(|w| w == b"%PDF-") {
+        return Err(Error::NotPdf);
+    }
+    let doc = Document::open(input)?;
+    fonts(options)?;
+    let all = doc.pages()?;
+    let wanted = wanted_pages(options, all.len())?;
+    let has_text = |&n: &usize| {
+        extract_page(&doc, &all[n - 1], n as u32)
+            .is_ok_and(|page| page.layout.blocks.iter().any(|b| !b.protected))
+    };
+    if !wanted.iter().any(has_text) {
+        return Err(Error::NoText);
+    }
+    Ok(wanted.len())
+}
+
 /// Translate the English PDF `input` into Spanish and save it as `output`, which must not exist yet.
-/// Setting `cancel` stops after the texts the model is working on.
+/// Setting `cancel` stops after the texts the model is working on, and saves no PDF.
 pub fn translate_pdf(
     input: &Path,
     output: &Path,
@@ -108,7 +163,10 @@ pub fn translate_pdf(
     }
     let doc = Document::open(input)?;
     let (bytes, report) = translate(&doc, engine, options, progress, cancel)?;
-    save(output, &bytes)?;
+    if !report.cancelled {
+        save(output, &bytes)?;
+        Saved::remove(options.resume.as_deref());
+    }
     Ok(report)
 }
 
@@ -127,6 +185,33 @@ fn save(output: &Path, bytes: &[u8]) -> Result<(), Error> {
         })
 }
 
+fn fonts(options: &Options) -> Result<FontSet, Error> {
+    let dir = options.fonts_dir.clone().unwrap_or_else(system_fonts);
+    let fonts = FontSet::for_language(&dir, &spanish());
+    if fonts.is_empty() {
+        return Err(Error::NoFonts(dir));
+    }
+    Ok(fonts)
+}
+
+fn spanish() -> Language {
+    "es".parse().expect("Spanish is a known language")
+}
+
+/// The pages to translate, in order.
+fn wanted_pages(options: &Options, last: usize) -> Result<Vec<usize>, Error> {
+    let mut wanted = options.pages.clone();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if let Some(&page) = wanted.iter().find(|&&n| n == 0 || n > last) {
+        return Err(Error::NoSuchPage { page, last });
+    }
+    if wanted.is_empty() {
+        wanted = (1..=last).collect();
+    }
+    Ok(wanted)
+}
+
 fn translate(
     doc: &Document,
     engine: &dyn Engine,
@@ -134,76 +219,103 @@ fn translate(
     progress: &mut dyn FnMut(Progress),
     cancel: &AtomicBool,
 ) -> Result<(Vec<u8>, Report), Error> {
-    let spanish: Language = "es".parse().expect("Spanish is a known language");
-    let fonts_dir = options.fonts_dir.clone().unwrap_or_else(system_fonts);
-    let fonts = FontSet::for_language(&fonts_dir, &spanish);
-    if fonts.is_empty() {
-        return Err(Error::NoFonts(fonts_dir));
-    }
+    let spanish = spanish();
+    let fonts = fonts(options)?;
     let all = doc.pages()?;
-    let mut wanted = options.pages.clone();
-    wanted.sort_unstable();
-    wanted.dedup();
-    if let Some(&n) = wanted.iter().find(|&&n| n == 0 || n > all.len()) {
-        return Err(Error::NoSuchPage(n));
-    }
-    if wanted.is_empty() {
-        wanted = (1..=all.len()).collect();
-    }
+    let wanted = wanted_pages(options, all.len())?;
 
-    // The translations of many pages are made together, which a graphics card needs to be fast, and kept in
-    // memory. Then the pages are written from there.
-    let mut cache: BTreeMap<String, String> = BTreeMap::new();
-    let mut report = Report::default();
-    let mut waiting: Vec<(usize, String)> = Vec::new();
-    let mut any_text = false;
+    let mut found = Vec::new();
     for (i, &n) in wanted.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         // A page that cannot be read is reported when it comes to writing it.
         if let Ok(page) = extract_page(doc, &all[n - 1], n as u32) {
-            for block in page.layout.blocks.iter().filter(|b| !b.protected) {
-                any_text = true;
-                waiting.push((n, block.source()));
-            }
+            let blocks = page.layout.blocks.into_iter().filter(|b| !b.protected);
+            found.extend(blocks.map(|block| Found { page: n, block }));
         }
-        if waiting.len() < engine.batch_size() && i + 1 < wanted.len() {
-            continue;
-        }
-        let texts: Vec<String> = waiting
-            .iter()
-            .map(|(_, t)| t)
-            .filter(|t| !cache.contains_key(&cache_key(&spanish, t)))
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let answers: BTreeMap<String, Option<String>> = texts
-            .iter()
-            .cloned()
-            .zip(blocks::translate(engine, &texts)?)
-            .collect();
-        for (page, text) in waiting.drain(..) {
-            // Without an answer the text is written back as it was.
-            if let Some(None) = answers.get(&text) {
-                report.left.push(Left {
-                    page,
-                    why: Why::NoAnswer,
-                });
-            }
-            let key = cache_key(&spanish, &text);
-            if let Some(answer) = answers.get(&text) {
-                cache.insert(key, answer.clone().unwrap_or(text));
-            }
-        }
-        progress(Progress::Translated {
+        progress(Progress::Read {
             done: i + 1,
             pages: wanted.len(),
         });
     }
-    if !any_text && !cancel.load(Ordering::Relaxed) {
+    if found.is_empty() && !cancel.load(Ordering::Relaxed) {
         return Err(Error::NoText);
+    }
+    let paragraphs = paragraphs::group(&found);
+    drop(found);
+
+    // The translations of many pages are made together, which a graphics card needs to be fast, and kept in
+    // memory. Then the pages are written from there.
+    let mut cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut report = Report::default();
+    let mut saved = Saved::open(options.resume.as_deref()).map_err(Error::Resume)?;
+    let whole: usize = paragraphs.iter().map(|p| p.text.len()).sum();
+    let mut ready = 0;
+    let mut next = 0;
+    let mut show = |ready: usize| {
+        progress(Progress::Translated {
+            percent: (ready * 100 / whole.max(1)) as u8,
+        });
+    };
+    while next < paragraphs.len() && !cancel.load(Ordering::Relaxed) {
+        // As many as it takes to have a full group of texts that are new.
+        let mut texts = BTreeSet::new();
+        let first = next;
+        while next < paragraphs.len() && texts.len() < engine.batch_size() {
+            let text = &paragraphs[next].text;
+            if saved.get(text).is_none() {
+                texts.insert(text.clone());
+            }
+            next += 1;
+        }
+        let texts: Vec<String> = texts.into_iter().collect();
+        if !texts.is_empty() {
+            let length: usize = paragraphs[first..next].iter().map(|p| p.text.len()).sum();
+            let answers = blocks::translate(engine, &texts, &mut |part| {
+                show(ready + (length as f32 * part) as usize);
+                !cancel.load(Ordering::Relaxed)
+            })?;
+            let new = texts
+                .into_iter()
+                .zip(answers)
+                .filter_map(|(text, answer)| Some((text, answer?)))
+                .collect();
+            saved.add(new).map_err(Error::Resume)?;
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        for p in &paragraphs[first..next] {
+            let pieces = saved.get(&p.text).and_then(|answer| p.share(answer));
+            match pieces {
+                Some(pieces) => {
+                    let doubtful = |a: &String| blocks::is_doubtful(engine, &p.text, a);
+                    if saved.get(&p.text).is_some_and(doubtful) {
+                        report.doubtful.push(p.parts[0].0);
+                    }
+                    for ((_, source), piece) in p.parts.iter().zip(pieces) {
+                        cache.insert(cache_key(&spanish, source), piece);
+                    }
+                }
+                // Without an answer the text is written back as it was.
+                None => {
+                    for (page, source) in &p.parts {
+                        cache.insert(cache_key(&spanish, source), source.clone());
+                        report.left.push(Left {
+                            page: *page,
+                            why: Why::NoAnswer,
+                        });
+                    }
+                }
+            }
+            ready += p.text.len();
+        }
+        show(ready);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return Ok((Vec::new(), report));
     }
 
     let pages = wanted.len();
@@ -228,8 +340,7 @@ fn translate(
         cancel,
     )
     .map_err(|e| match e {
-        PipelineError::Pdf(e) => Error::Pdf(e),
-        PipelineError::NoFonts => Error::NoFonts(fonts_dir.clone()),
+        PipelineError::Pdf(e) => Error::from(e),
         e => Error::Write(e.to_string()),
     })?;
     report.pages = outcome.pages;

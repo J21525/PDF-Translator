@@ -13,6 +13,7 @@ The licence text is in each folder. Changes made to `celsus-core`:
 - Removed the parts that use online services or that this app does not need: `provider.rs`, `assist.rs`, `metadata.rs` and `release.rs`, with their tests and examples, and the `ureq` dependency.
 - Removed the `out_of_credit` field from `pipeline::Outcome`, which belonged to those services.
 - `extract.rs`: a title that reaches a little over the gap between two columns no longer makes the left column count as wider, which turned its paragraphs into lists of lines.
+- `extract.rs`: lines of a justified paragraph that end in the same short word are no longer taken for a narrow column, which cut the paragraph into pieces.
 - `render.rs`: text that had to shrink no longer gets a thin outline, which Chrome and Edge draw too thick.
 
 In both folders, `Cargo.toml` states the version, licence and repository directly.

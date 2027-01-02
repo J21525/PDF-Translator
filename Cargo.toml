@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/engine", "vendor/celsus-core", "vendor/celsus-pdf"]
-default-members = ["crates/core", "crates/engine"]
+members = ["crates/cli", "crates/core", "crates/engine", "vendor/celsus-core", "vendor/celsus-pdf"]
+default-members = ["crates/cli", "crates/core", "crates/engine"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 repository = "https://github.com/J21525/PDF-Translator"
@@ -12,6 +12,7 @@ repository = "https://github.com/J21525/PDF-Translator"
 [workspace.dependencies]
 celsus-core = { path = "vendor/celsus-core" }
 celsus-pdf = { path = "vendor/celsus-pdf" }
+pdf-translator-core = { path = "crates/core" }
 pdf-translator-engine = { path = "crates/engine" }
 
 [profile.release]
